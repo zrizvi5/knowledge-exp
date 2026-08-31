@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help Center · signed out — A Better Knowledge Experience</title>
+<link rel="stylesheet" href="shared/app.css">
+</head>
+<body>
+<main class="tight"><section class="view on" id="view"></section></main>
+
+<script src="shared/data.js"></script>
+<script src="shared/engine.js"></script>
+<script src="shared/ui.js"></script>
+<script>
+/* ══════════════════════════════════════════════════════════════
+   VIEW 3 — HELP CENTER, SIGNED OUT
+   No global user-context switcher, because there is no user
+   context. The visitor starts with the WHOLE article and narrows
+   down: telling us something removes what doesn't apply to them,
+   it never unlocks something that was being withheld.
+   ══════════════════════════════════════════════════════════════ */
+
+const ST = {
+  ctx:{role:null, tier:null, region:null},
+  topic:T_LOGIN,
+  prev:{}
+};
+
+chrome("signedout");
+
+const ROWS = [
+  {d:"role",   t:"Your role",     s:"who you are on Ramp"},
+  {d:"region", t:"Where you are", s:"changes payment and comms specifics"},
+  {d:"tier",   t:"Your plan",     s:"Plus has extra controls"}
+];
+
+/* who a section is written for — "" when it's true for everyone */
+function audience(u){
+  return DIMS.filter(d => u.applicability[d].indexOf("any") === -1)
+    .map(d => u.applicability[d].map(vlab).join(" or ")).join(" · ");
+}
+
+function render(){
+  const topic = ST.topic;
+  const res = retrieve("", ST.ctx, {mode:"article", topic:topic, nullMatchesAll:true});
+  const p = pageMeta(topic);
+  const set = DIMS.filter(d => ST.ctx[d] != null);
+
+  /* same order as the signed-in page and the Article Editor preview */
+  const art = ARTICLES.find(a => a.topic === topic && a.status !== "retired");
+  const seq = art
+    ? res.ranked.slice().sort((x, y) => {
+        const i = art.units.indexOf(x.u.id), j = art.units.indexOf(y.u.id);
+        return (i === -1 ? 999 : i) - (j === -1 ? 999 : j);
+      })
+    : res.ranked;
+
+  let h = "<div class='hc noaside'>" + navHTML(topic, ST.ctx, true) + "<div class='art'>";
+
+  h += "<div class='crumb'><b>Ramp Help Center</b><span>›</span>"
+    + p.crumb.map(c => "<span>" + c + "</span>").join("<span>›</span>") + "</div>";
+  h += "<h1>" + esc(p.title) + "</h1>";
+  h += "<div class='subrow'><span class='chip dim'>signed out — we don't know who you are</span></div>";
+
+  /* ── the filter panel ─────────────────────────────── */
+  h += "<div class='gpanel'><div style='display:flex;align-items:center;gap:9px;margin-bottom:4px;flex-wrap:wrap'>"
+    + "<span class='eyebrow'>Narrow it down — optional</span>"
+    + "<span class='tiny muted'>the whole article is here; narrowing just hides what isn't about you</span>"
+    + (set.length ? "<button class='btn sm ghost' id='clearAll' style='margin-left:auto'>Clear</button>" : "")
+    + "</div>";
+  ROWS.forEach(r => {
+    h += "<div class='grow'><div class='gl'><b>" + r.t + "</b><span>" + r.s + "</span></div>"
+      + "<div class='seg lime'>"
+      + "<button data-guest='" + r.d + "::' aria-pressed='" + (ST.ctx[r.d] == null) + "' class='unk'>Any</button>"
+      + DIM_VALUES[r.d].map(val => "<button data-guest='" + r.d + "::" + val + "' aria-pressed='" + (ST.ctx[r.d] === val) + "'>"
+          + vlab(val) + "</button>").join("")
+      + "</div></div>";
+  });
+  h += "</div>";
+
+  h += "<div class='filterline'>"
+    + (set.length
+       ? "<span class='chip lime'>Filtered to " + set.map(d => vlab(ST.ctx[d])).join(" · ") + "</span>"
+         + "<span class='tiny muted'>anything written for someone else is hidden</span>"
+       : "<span class='chip dim'>Showing everything</span>"
+         + "<span class='tiny muted'>including the parts that only apply to some people — tell us anything above and those drop away</span>")
+    + "</div>";
+
+  /* ── the article ──────────────────────────────────── */
+  if(seq.length){
+    seq.forEach((c, i) => {
+      const aud = audience(c.u);
+      h += "<div class='ku-block' data-k='" + bkey(c.u) + "' id='sec-" + i + "'>"
+        + "<h3>" + esc(c.u.canonical_question) + "</h3>"
+        + (aud ? "<div class='audience'>Applies to <b>" + esc(aud) + "</b></div>" : "")
+        + "<p class='short'>" + c.u.content.short_answer + "</p>"
+        + "<div class='detail'>" + esc(c.u.content.full_detail) + "</div></div>";
+    });
+  } else {
+    h += "<div class='empty'>We don't have anything on this topic yet.<br>"
+      + "<span class='tiny'>Ask Ramp can still try, and the question gets logged so it gets written.</span></div>";
+  }
+
+  h += "</div></div>";
+  $("#view").innerHTML = h;
+
+  document.querySelectorAll("[data-guest]").forEach(b => {
+    b.onclick = () => {
+      const [d, val] = b.getAttribute("data-guest").split("::");
+      ST.ctx[d] = val || null;
+      render();
+    };
+  });
+  const ca = $("#clearAll");
+  if(ca) ca.onclick = () => { DIMS.forEach(d => { ST.ctx[d] = null; }); render(); };
+  document.querySelectorAll("[data-topic]").forEach(a => {
+    a.onclick = e => { e.preventDefault(); ST.topic = a.getAttribute("data-topic"); render(); };
+  });
+  animateEnter("#view", seq.map(c => bkey(c.u)), ST.prev);
+}
+
+render();
+</script>
+</body>
+</html>

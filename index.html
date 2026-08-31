@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help Operator Console — A Better Knowledge Experience</title>
+<link rel="stylesheet" href="shared/app.css">
+</head>
+<body>
+<main class="tight"><section class="view on" id="view"></section></main>
+
+<script src="shared/data.js"></script>
+<script src="shared/engine.js"></script>
+<script src="shared/ui.js"></script>
+<script>
+/* ══════════════════════════════════════════════════════════════
+   VIEW 1 — HELP OPERATOR CONSOLE  (entry point)
+
+   Four surfaces:
+     · Knowledge Unit Editor        — author one atom
+     · Knowledge Unit Review Queue  — integrity-engine output
+     · Article Editor               — package atoms into a
+                                      determined article
+     · Article Reviews              — AI decides *nothing*; it
+                                      surfaces which themes deserve
+                                      a determined article at all,
+                                      learned from inbound chats
+   ══════════════════════════════════════════════════════════════ */
+
+const ST = {
+  sub:"kunits",
+  selUnit:param("unit") || "KU-NOTIF-CARDHOLDER-01",
+  selQ:null,
+  selArt:"ART-NOTIF-01",
+  selCand:"AC1",
+  approved:{},
+  listOpen:true,
+  pvCtx:{role:"cardholder", tier:"base", region:"us"},
+  returnArt:null          // set when a unit is being authored inside an article
+};
+if(!byId(ST.selUnit)) ST.selUnit = "KU-NOTIF-CARDHOLDER-01";
+let NEWSEQ = 0;
+
+chrome("console");
+
+const SUBS = [
+  {k:"kunits",   t:"Knowledge Unit Editor"},
+  {k:"kqueue",   t:"Knowledge Unit Review Queue"},
+  {k:"articles", t:"Article Editor"},
+  {k:"areviews", t:"Article Reviews"}
+];
+
+const AI_NOTE = {
+  "content.short_answer":"Drafted by condensing <code>full_detail</code>. Length-capped for chat and inline surfaces.",
+  "canonical_question":"Drafted from the section heading plus the phrasings users actually typed in search and chat logs.",
+  "governance.verification":"AI diffed <code>full_detail</code> against the source of truth and found no drift. A human confirms the verdict.",
+  "identity.id_topic":"Classified into the existing controlled vocabulary. AI may never invent a topic.",
+  "relationships.prerequisite_of":"Proposed from co-read sequences in session logs.",
+  "relationships.related":"Proposed from applicability overlap on the same topic."
+};
+const isApproved = (u, f) => !!ST.approved[u.id + "::" + f];
+
+function render(){
+  const openQ = QUEUE.filter(q => !q.done).length;
+  const openA = ART_CANDIDATES.filter(c => !c.decision).length;
+  let h = "<div class='opsub'>" + SUBS.map(s =>
+      "<button aria-pressed='" + (ST.sub === s.k) + "' data-sub='" + s.k + "'>" + s.t
+      + (s.k === "kqueue" && openQ ? " <span class='badge'>" + openQ + "</span>" : "")
+      + (s.k === "areviews" && openA ? " <span class='badge'>" + openA + "</span>" : "")
+      + "</button>").join("") + "</div>";
+
+  h += ST.sub === "kunits"   ? editorHTML()
+     : ST.sub === "kqueue"   ? queueHTML()
+     : ST.sub === "articles" ? articleHTML()
+     :                         reviewsHTML();
+  $("#view").innerHTML = h;
+
+  document.querySelectorAll("[data-sub]").forEach(b => { b.onclick = () => { ST.sub = b.getAttribute("data-sub"); render(); }; });
+  if(ST.sub === "kunits")   wireEditor();
+  if(ST.sub === "kqueue")   wireQueue();
+  if(ST.sub === "articles") wireArticle();
+  if(ST.sub === "areviews") wireReviews();
+}
+
+/* ══════════ shared: new knowledge unit + AI drafting ══════════ */
+function newUnit(topic, artId){
+  NEWSEQ++;
+  const n = ku("KU-DRAFT-" + String(NEWSEQ).padStart(2, "0"), "", "", "",
+    {}, {owner:"", source_of_truth:"", verification:"needs-review", last_reviewed:TODAY},
+    {id_topic:topic || TOPIC_VOCAB[0], version:0, status:"draft", last_reviewed_at:TODAY}, {});
+  n._isNew = true; n._appConfirmed = false; n._aiDrafted = false;
+  DATA.push(n);
+  if(artId){ const a = artById(artId); if(a) a.units.push(n.id); }
+  return n;
+}
+/* what a human has to supply before AI has anything to work from */
+function gateState(u){
+  const plain = u.content.full_detail.replace(/<[^>]*>/g, "").trim();
+  return [
+    {k:"detail", ok:plain.length >= 60, t:"Write <b>full_detail</b> — the substantive answer, in your own words",
+     d:"AI has nothing to condense, classify or cross-check until a person has written the claim. " + (plain.length ? plain.length + " / 60 characters." : "Empty.")},
+    {k:"app", ok:u._appConfirmed, t:"Declare <b>applicability</b> — who this is unconditionally true for",
+     d:"Set at least one of role · tier · region, or confirm it is universal. AI is never allowed to guess this: mistagging it is the failure mode of the whole system."},
+    {k:"owner", ok:!!u.governance.owner, t:"Name an <b>owner</b>",
+     d:"Accountability for a customer-facing claim never leaves a person."},
+    {k:"sot", ok:!!u.governance.source_of_truth, t:"Link a <b>source of truth</b>",
+     d:"Without it the integrity engine has nothing to diff against, so <code>verification</code> can never be earned."}
+  ];
+}
+const gateOpen = u => gateState(u).every(g => g.ok);
+
+function toQuestion(s){
+  const lc = x => x.charAt(0).toLowerCase() + x.slice(1);
+  const plural = x => /s$/.test(x.trim()) && !/ss$/.test(x.trim());
+  let t = String(s).trim().replace(/\s+/g, " ").replace(/[.\s]+$/, "").replace(/^(no|yes)\s*[—,–-]?\s*/i, "");
+  if(/^(how|what|can|why|when|where|do|does|is|are|should|which)\b/i.test(t)) return t.replace(/\?+$/, "") + "?";
+  const mine = x => x.replace(/\byour\b/gi, "my").replace(/\byou\b/gi, "I");
+  let m;
+  if((m = t.match(/^(?:you can|you may|users can|you are able to)\s+(.+)$/i)))
+    return "How do I " + mine(lc(m[1])) + "?";
+  if((m = t.match(/^(?:you must|you have to|you need to)\s+(.+)$/i)))
+    return "Do I have to " + mine(lc(m[1])) + "?";
+  if((m = t.match(/^(?:ramp|we)\s+charges?\s+(.+)$/i)))
+    return "Does Ramp charge " + lc(m[1]) + "?";
+  if((m = t.match(/^(?:ramp|we)\s+(\w{3,}?)s\s+(.+)$/i)))
+    return "How does Ramp " + m[1].toLowerCase() + " " + lc(m[2]) + "?";
+  if((m = t.match(/^(?:ramp|we)\s+(.+)$/i)))
+    return "How does Ramp " + lc(m[1]) + "?";
+  if((m = t.match(/^(.{3,80}?)\s+(?:takes?|settles?|arrives?|reaches?|is delivered|are delivered)\b.*$/i)))
+    return "How long " + (plural(m[1]) ? "do " : "does ") + lc(m[1]) + " take?";
+  if((m = t.match(/^(.{3,80}?)\s+(is|are)\s+(free|available|mandatory|required|supported|included|optional|scoped)\b.*$/i)))
+    return (m[2].toLowerCase() === "are" ? "Are " : "Is ") + lc(m[1]) + " " + m[3].toLowerCase() + "?";
+  if((m = t.match(/^(.{3,80}?)\s+(?:can|may|cannot|can't)\s+(.+)$/i)))
+    return "Can " + lc(m[1]) + " " + lc(m[2]) + "?";
+  if((m = t.match(/^(?:go to|open|navigate to|head to)\s+(.+)$/i)))
+    return "Where do I find " + lc(m[1]) + "?";
+  return "What do I need to know about " + lc(t.slice(0, 90)) + "?";
+}
+function aiDraft(u){
+  const plain = u.content.full_detail.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const first = (plain.split(/[.!?]\s/)[0] || plain).trim();
+  const cls = classifyIntent(plain);
+  const topic = cls ? cls.topic : u.identity.id_topic;
+  const related = DATA.filter(x => x.id !== u.id && x.identity.id_topic === topic && x.identity.status === "published")
+    .map(x => ({x:x, o:DIMS.filter(d => x.applicability[d].join() === u.applicability[d].join()).length}))
+    .sort((a, b) => b.o - a.o).slice(0, 3).map(r => r.x.id);
+  u.content.short_answer = first.length > 200 ? first.slice(0, 197) + "…" : first;
+  u.canonical_question = toQuestion(first);
+  u.identity.id_topic = topic;
+  u.relationships.related = related;
+  u._aiDrafted = true;
+  u._aiTopicHits = cls ? cls.hits.slice(0, 4) : [];
+  ["content.short_answer","canonical_question","identity.id_topic","relationships.related",
+   "governance.verification","relationships.prerequisite_of"].forEach(f => { delete ST.approved[u.id + "::" + f]; });
+  return {topic:topic, hits:u._aiTopicHits, related:related};
+}
+
+/* ══════════ 1a. KNOWLEDGE UNIT EDITOR ══════════ */
+function editorHTML(){
+  const u = byId(ST.selUnit);
+  const isNew = !!u._isNew;
+  const locked = isNew && !u._aiDrafted;
+  const gates = gateState(u);
+
+  /* ── left: unit list (collapsible) ── */
+  let list;
+  if(ST.listOpen){
+    list = "<div class='ulist hi'>"
+      + "<div class='lhead'><span class='n'>Knowledge units</span>"
+      + "<span class='mono tiny muted' style='margin-left:auto'>" + DATA.length + "</span>"
+      + "<button class='collapse' id='colBtn' title='Hide the list'>‹</button></div>"
+      + "<button class='btn sm lime' id='newKU' style='width:100%;margin-bottom:9px'>＋ New Knowledge Unit</button>"
+      + "<input id='usearch' placeholder='Search units…' value=''>";
+    [T_NOTIF, T_LOGIN, T_BILL].concat(
+      [...new Set(DATA.map(x => x.identity.id_topic))].filter(t => [T_NOTIF, T_LOGIN, T_BILL].indexOf(t) === -1)
+    ).forEach(t => {
+      const us = DATA.filter(x => x.identity.id_topic === t);
+      if(!us.length) return;
+      list += "<div class='grp'>" + t + " <span class='mono' style='font-weight:600'>(" + us.length + ")</span></div>";
+      us.forEach(x => {
+        list += "<button class='u' data-sel='" + x.id + "' aria-pressed='" + (x.id === u.id) + "'>"
+          + "<span class='id'>" + x.id + "</span><span class='q'>" + esc(x.canonical_question || "— untitled draft —") + "</span>"
+          + "<span class='s'>"
+          + "<span class='chip " + (x.identity.status === "published" ? (x.governance.verification === "verified" ? "ok" : "warn") : "bad") + "' style='font-size:9.5px;padding:1px 6px'>"
+          + (x.identity.status === "published" ? x.governance.verification : x.identity.status) + "</span>"
+          + (x.relationships.superseded_by ? "<span class='chip bad' style='font-size:9.5px;padding:1px 6px'>superseded</span>" : "")
+          + (x._isNew ? "<span class='chip lime' style='font-size:9.5px;padding:1px 6px'>new</span>" : "")
+          + "</span></button>";
+      });
+    });
+    list += "</div>";
+  } else {
+    list = "<div class='railstub'><button class='collapse' id='colBtn' title='Show the list'>›</button>"
+      + "<div class='lbl'>" + DATA.length + " units</div>"
+      + "<button class='collapse' id='newKU' title='New Knowledge Unit'>＋</button></div>";
+  }
+
+  /* ── validation ── */
+  const errs = [];
+  if(!u.canonical_question) errs.push("<b>canonical_question is empty</b> — nothing can retrieve this unit yet.");
+  if(!u.content.full_detail) errs.push("<b>full_detail is required</b> — a human writes the substantive answer.");
+  if(!DIMS.some(d => u.applicability[d].indexOf("any") === -1) && !u._appConfirmed)
+    errs.push("Applicability is <code>any</code> on all three dimensions — confirm this unit really is universal, or scope it.");
+  if(!u.governance.owner) errs.push("<b>Owner is required.</b> Accountability for a customer-facing claim never leaves a person.");
+  if(!u.governance.source_of_truth) errs.push("<b>Source of truth is required</b> — without it the integrity engine can't detect drift.");
+  const unapproved = Object.keys(AI_NOTE).filter(f => !isApproved(u, f));
+  if(locked) errs.push("<b>AI hasn't drafted yet</b> — finish the human-owned fields above, then request a draft.");
+  else if(unapproved.length) errs.push("<b>" + unapproved.length + " AI-drafted field" + (unapproved.length > 1 ? "s" : "") + " awaiting human approval:</b> <code>" + unapproved.map(f => f.split(".").pop()).join("</code>, <code>") + "</code>");
+
+  /* ── field renderers ── */
+  const F = (path, label, inner, cls, hint) =>
+    "<div class='f " + (cls || "") + "'><label>" + dotFor(path) + "<span>" + label + "</span>"
+    + "<span class='own'>" + OWN_LABEL[OWN[path]] + "</span>"
+    + (isNew && OWN[path] === "hum" ? "<span class='reqmark'>required first</span>" : "")
+    + "</label>" + inner + (hint ? "<div class='hint'>" + hint + "</div>" : "") + "</div>";
+
+  const aiField = (path, label, inner, lockWhy) => {
+    if(locked){
+      return "<div class='f locked'><label>" + dotFor(path) + "<span>" + label + "</span>"
+        + "<span class='own'>AI → human · waiting</span></label>"
+        + inner.replace(/<(input|textarea|select)/g, "<$1 disabled")
+        + "<div class='why'>✦ " + (lockWhy || "AI can't draft this yet.") + "</div></div>";
+    }
+    const ok = isApproved(u, path);
+    return "<div class='f aidraft " + (ok ? "approved" : "") + "'>"
+      + "<label>" + dotFor(path) + "<span>" + label + "</span><span class='own'>AI drafted → human approves</span></label>"
+      + inner
+      + "<div class='aibar'><span class='st " + (ok ? "done" : "") + "'>" + (ok ? "✓ approved by you" : "✦ AI suggestion — not yet approved") + "</span>"
+      + (ok ? "<button class='btn sm ghost' data-unapprove='" + path + "'>Un-approve</button>"
+            : "<button class='btn sm lime' data-approve='" + path + "'>Approve</button><button class='btn sm ghost' data-focus='" + path + "'>Edit instead</button>")
+      + "</div><div class='hint'>" + AI_NOTE[path] + "</div></div>";
+  };
+
+  /* ── form ── */
+  let form = "";
+
+  if(ST.returnArt){
+    const a = artById(ST.returnArt);
+    form += "<div class='newbar'><span class='chip ink'>authoring inside an article</span>"
+      + "<span class='t'>" + esc(a.title) + "</span>"
+      + "<span class='tiny muted'>this unit is attached to that article</span>"
+      + "<button class='btn sm ghost' id='backArt' style='margin-left:auto'>← back to the article</button></div>";
+  }
+
+  if(isNew){
+    form += "<div class='gate'><div class='t'>✦ AI is waiting on you</div>"
+      + "<div class='tiny' style='color:#5b4a1c;line-height:1.5'>A new unit starts almost entirely human-owned. AI can condense, classify and cross-check — it cannot invent the claim or decide who it applies to. Finish these four, then it has something to work from:</div>"
+      + "<ol>" + gates.map(g => "<li class='" + (g.ok ? "done" : "") + "'>" + g.t + (g.ok ? "" : " <span class='muted'>— " + g.d + "</span>") + "</li>").join("") + "</ol>"
+      + "<div style='margin-top:11px;display:flex;gap:8px;align-items:center;flex-wrap:wrap'>"
+      + "<button class='btn sm " + (gateOpen(u) ? "lime" : "") + "' id='askAI' " + (gateOpen(u) ? "" : "disabled") + ">✦ Ask AI to draft the rest</button>"
+      + "<span class='tiny muted'>" + (gateOpen(u) ? "AI will propose short_answer, canonical_question, topic and related units — all as unapproved drafts."
+          : gates.filter(g => !g.ok).length + " of 4 still needed") + "</span></div></div>";
+  }
+
+  form += "<div class='form'><div class='form-h'>"
+    + "<span class='id'>" + u.id + "</span>"
+    + "<span class='chip dim'>v" + u.identity.version + "</span>"
+    + "<span class='chip " + (u.identity.status === "published" ? "ok" : "bad") + "'>" + u.identity.status + "</span>"
+    + (u.relationships.superseded_by ? "<span class='chip bad'>superseded by " + u.relationships.superseded_by + "</span>" : "")
+    + (articlesWith(u.id).length
+        ? "<span class='chip lime'>in " + articlesWith(u.id).length + " determined article" + (articlesWith(u.id).length > 1 ? "s" : "") + "</span>" : "")
+    + "<div class='legend' style='margin-left:auto'>"
+    + "<span class='lg'><span class='dot ai'></span>AI / system</span>"
+    + "<span class='lg'><span class='dot rev'></span>AI → human</span>"
+    + "<span class='lg'><span class='dot hum'></span>human</span></div></div>";
+
+  /* content */
+  form += "<div class='fs'><div class='fs-t'>Retrieval-facing content<span class='hr'></span></div>";
+  form += F("content.full_detail", "content.full_detail",
+    "<textarea data-field='content.full_detail' rows='" + (isNew ? 8 : 6) + "' placeholder='" + (isNew ? "Write the answer a person would actually give. One claim, unconditionally true for the audience you are about to declare — no “it depends” buried inside." : "") + "'>" + esc(u.content.full_detail) + "</textarea>", "",
+    "A person writes this. AI may cross-check it against the source of truth, but never authors it. Plain text — line breaks and <code>\u2022</code> bullets are kept, and every surface renders it the same way.");
+  form += aiField("canonical_question", "canonical_question",
+    "<input type='text' data-field='canonical_question' value=\"" + esc(u.canonical_question) + "\">",
+    "Needs <code>full_detail</code> first — the question is derived from the answer, not the other way round.");
+  form += aiField("content.short_answer", "content.short_answer",
+    "<textarea data-field='content.short_answer' rows='2'>" + esc(u.content.short_answer) + "</textarea>",
+    "Nothing to condense yet.");
+  form += "</div>";
+
+  /* applicability */
+  form += "<div class='fs'><div class='fs-t'>Applicability — human-owned<span class='hr'></span>"
+    + "<span class='chip bad' style='letter-spacing:0;text-transform:none'>mistagging here is <b>the</b> failure mode</span></div>";
+  DIMS.forEach(d => {
+    const vals = u.applicability[d];
+    const chips = vals.map(val => "<span class='v " + (val === "any" ? "any" : "") + "'>" + vlab(val)
+      + "<button data-rm='" + d + "::" + val + "' title='remove'>×</button></span>").join("");
+    const addable = ["any"].concat(DIM_VALUES[d]).filter(x => vals.indexOf(x) === -1);
+    form += F("applicability." + d, "applicability." + d,
+      "<div class='arr'>" + chips
+      + (addable.length ? "<select class='psel' data-add='" + d + "' style='padding:4px 8px'><option value=''>＋ add…</option>"
+          + addable.map(x => "<option value='" + x + "'>" + vlab(x) + "</option>").join("") + "</select>" : "")
+      + "</div>", "",
+      d === "role" ? "AI cross-checks these values against the product's entitlement model and flags a mismatch — it does not set them."
+        : "<code>any</code> means the unit is universal on this dimension.");
+  });
+  if(!u._appConfirmed && !DIMS.some(d => u.applicability[d].indexOf("any") === -1)){
+    form += "<div style='display:flex;gap:9px;align-items:center;flex-wrap:wrap;padding:9px 11px;border:1px dashed var(--line2);border-radius:8px;background:#fbfaf6'>"
+      + "<span class='tiny'>Universal on all three dimensions?</span>"
+      + "<button class='btn sm ghost' id='confApp'>Yes — confirm this is true for everyone</button>"
+      + "<span class='tiny muted'>an explicit decision, not a default</span></div>";
+  }
+  form += "</div>";
+
+  /* identity */
+  form += "<div class='fs'><div class='fs-t'>Identity &amp; lineage<span class='hr'></span></div>";
+  form += F("identity.id", "identity.id", "<input type='text' value='" + u.id + "' readonly>", "ro", "Assigned by the system.");
+  form += aiField("identity.id_topic", "identity.id_topic",
+    "<div class='vocab'><select data-field='identity.id_topic'>"
+    + TOPIC_VOCAB.map(t => "<option" + (u.identity.id_topic === t ? " selected" : "") + ">" + t + "</option>").join("")
+    + "</select><span class='lock'>🔒 locked vocabulary</span>"
+    + "<button class='reqtopic' id='reqtopic'>＋ request new topic (needs approval)</button></div>",
+    "AI classifies from <code>full_detail</code>. Nothing written yet, so nothing to classify.");
+  form += "<div class='hint' style='margin:-6px 0 13px'>You cannot free-type a topic. AI may only classify into topics that already exist — this is what stops taxonomy hallucination and the sprawl that made the old Help Center un-navigable."
+    + (u._aiTopicHits && u._aiTopicHits.length ? " <b>Classified on:</b> <span class='mono'>" + u._aiTopicHits.join(", ") + "</span>" : "") + "</div>";
+  form += "<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>"
+    + F("identity.version", "identity.version", "<input type='text' value='v" + u.identity.version + "' readonly>", "ro")
+    + F("identity.status", "identity.status",
+      "<select data-field='identity.status'>" + ["published", "draft", "deprecated"].map(x => "<option" + (u.identity.status === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>", "",
+      "Publish and deprecate are human decisions.")
+    + "</div></div>";
+
+  /* relationships */
+  form += "<div class='fs'><div class='fs-t'>Relationships — edges stored in the record<span class='hr'></span></div>";
+  form += F("relationships.superseded_by", "relationships.superseded_by",
+    "<input type='text' value=\"" + (u.relationships.superseded_by || "— empty —") + "\" readonly>", "ro",
+    "Auto-set by the editorial <i>replace</i> flow. When populated, this unit is removed from the retrieval pool entirely — not down-ranked.");
+  form += "<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>"
+    + aiField("relationships.prerequisite_of", "relationships.prerequisite_of",
+        "<div class='arr'>" + (u.relationships.prerequisite_of.length ? u.relationships.prerequisite_of.map(kid).join(" ") : "<span class='muted tiny'>— none —</span>") + "</div>",
+        "Proposed from usage once the unit is live.")
+    + aiField("relationships.related", "relationships.related",
+        "<div class='arr'>" + (u.relationships.related.length ? u.relationships.related.map(kid).join(" ") : "<span class='muted tiny'>— none —</span>") + "</div>",
+        "Needs a topic and applicability before overlap can be computed.")
+    + "</div></div>";
+
+  /* governance — moved to the bottom */
+  form += "<div class='fs'><div class='fs-t'>Governance<span class='hr'></span>"
+    + "<span class='tiny muted' style='text-transform:none;letter-spacing:0'>accountability &amp; freshness</span></div>";
+  form += F("governance.owner", "governance.owner", "<input type='text' data-field='governance.owner' placeholder='" + (isNew ? "e.g. Support Content Ops" : "") + "' value=\"" + esc(u.governance.owner) + "\">", "",
+    "Required to publish. If this is empty, nobody is accountable for the claim.");
+  form += F("governance.source_of_truth", "governance.source_of_truth", "<input type='text' data-field='governance.source_of_truth' placeholder='" + (isNew ? "app.ramp.com/… or the policy doc this claim comes from" : "") + "' value=\"" + esc(u.governance.source_of_truth) + "\">", "",
+    "When this URL or flag changes, every unit citing it auto-flags to the review queue.");
+  form += aiField("governance.verification", "governance.verification",
+    "<select data-field='governance.verification'>" + ["verified", "needs-review"].map(x => "<option" + (u.governance.verification === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select>",
+    "AI can only diff against a source of truth once one is linked.");
+  form += F("governance.last_reviewed", "governance.last_reviewed", "<input type='text' value=\"" + u.governance.last_reviewed + "\" readonly>", "ro",
+    "System timestamp — re-stamped on publish. Not editable by hand.");
+  form += "</div>";
+
+  /* publish */
+  form += "<div class='pubbar'><div style='flex:1;min-width:260px'>"
+    + "<div class='val " + (errs.length ? "" : "ok") + "'>"
+    + "<div class='t'>" + (errs.length ? "✕ Cannot publish — " + errs.length + " blocker" + (errs.length > 1 ? "s" : "") : "✓ Ready to publish") + "</div>"
+    + (errs.length ? "<ul>" + errs.map(e => "<li>" + e + "</li>").join("") + "</ul>"
+      : "<div class='tiny' style='margin-top:5px;color:#136c4a'>Applicability declared, owner set, source of truth present, all AI drafts human-approved.</div>")
+    + "</div></div>"
+    + "<button class='btn " + (errs.length ? "" : "lime") + "' id='pub' " + (errs.length ? "disabled" : "") + ">Publish v" + (u.identity.version + 1) + "</button>"
+    + (locked ? "" : "<button class='btn ghost' id='approveAll'>Approve all AI drafts</button>")
+    + "</div></div>";
+
+  /* ── right: where this knowledge is referenced ── */
+  const r = refsFor(u.id);
+  const arts = articlesWith(u.id);
+  const totalQ = r.q.reduce((s, x) => s + x[1], 0);
+  let side = "<div class='oside hi'><div class='prev'>"
+    + "<div class='h'>Where this knowledge is commonly referenced</div><div class='b'>";
+  if(r.q.length){
+    side += "<div class='eyebrow' style='margin-bottom:7px'>Questions people actually ask · last 30 days</div>";
+    r.q.forEach(([q, n]) => {
+      side += "<div class='refq'><span class='vol " + (n >= 800 ? "hi" : "") + "'>" + n.toLocaleString() + "</span><span>" + esc(q) + "</span></div>";
+    });
+    side += "<div class='tiny muted' style='margin-top:8px'><b>" + totalQ.toLocaleString() + "</b> chats in 30 days land on this one claim.</div>";
+  } else {
+    side += "<div class='tiny muted'>No chat references in the last 30 days. Either this claim is new, or nobody is asking — worth knowing before you spend time on it.</div>";
+  }
+  side += "<div class='eyebrow' style='margin:14px 0 7px'>The determined article it lives in</div>";
+  if(arts.length){
+    side += "<div class='refa'><span class='ic'></span><span>" + esc(arts[0].title) + "</span>"
+      + "<span class='det'>" + arts[0].id + "</span></div>"
+      + "<div style='margin-top:10px'><button class='btn sm ghost' data-goart='" + arts[0].id + "'>Open in the Article Editor →</button></div>";
+  } else {
+    side += "<div class='tiny muted'>Not in a determined article. Ask Ramp still cites it.</div>";
+  }
+  side += "</div></div></div>";
+
+  return "<div class='ed" + (ST.listOpen ? "" : " collapsed") + "'>" + list + "<div>" + form + "</div>" + side + "</div>";
+}
+
+function wireEditor(){
+  const u = byId(ST.selUnit);
+  const cb = $("#colBtn"); if(cb) cb.onclick = () => { ST.listOpen = !ST.listOpen; render(); };
+  const nk = $("#newKU"); if(nk) nk.onclick = () => {
+    const n = newUnit(u.identity.id_topic);
+    ST.selUnit = n.id; ST.returnArt = null; render();
+    toast("New knowledge unit <span class='mono'>" + n.id + "</span>",
+      "Almost every field starts <b>human-owned</b>. AI stays locked until you've written the claim, declared who it applies to, named an owner and linked a source of truth.");
+  };
+  document.querySelectorAll("[data-sel]").forEach(b => { b.onclick = () => { ST.selUnit = b.getAttribute("data-sel"); ST.returnArt = null; render(); }; });
+  const s = $("#usearch");
+  if(s) s.oninput = () => {
+    const q = s.value.toLowerCase();
+    document.querySelectorAll("[data-sel]").forEach(b => { b.style.display = b.textContent.toLowerCase().indexOf(q) > -1 ? "" : "none"; });
+  };
+  const ba = $("#backArt"); if(ba) ba.onclick = () => { ST.selArt = ST.returnArt; ST.returnArt = null; ST.sub = "articles"; render(); };
+  document.querySelectorAll("[data-goart]").forEach(b => { b.onclick = () => { ST.selArt = b.getAttribute("data-goart"); ST.sub = "articles"; render(); }; });
+
+  const ai = $("#askAI"); if(ai) ai.onclick = () => {
+    const out = aiDraft(u); render();
+    toast("✦ AI drafted 4 fields from your <span class='mono'>full_detail</span>",
+      "Classified into <b>" + out.topic + "</b>" + (out.hits.length ? " on <span class='mono'>" + out.hits.join(", ") + "</span>" : "")
+      + " and proposed " + out.related.length + " related units by applicability overlap. All four land as <b>unapproved drafts</b> — publish stays blocked until you approve each one.");
+  };
+  const ca = $("#confApp"); if(ca) ca.onclick = () => {
+    u._appConfirmed = true; render();
+    toast("Confirmed universal on role · tier · region",
+      "Recorded as an explicit human decision. This is what lets the signed-out help center show the unit to everyone up front.");
+  };
+  document.querySelectorAll("[data-approve]").forEach(b => {
+    b.onclick = () => {
+      ST.approved[u.id + "::" + b.getAttribute("data-approve")] = true; render();
+      toast("Approved: <span class='mono'>" + b.getAttribute("data-approve") + "</span>",
+        "The AI's draft is now a human-owned decision. Publish stays blocked until every AI-drafted field on this unit has been approved.");
+    };
+  });
+  document.querySelectorAll("[data-unapprove]").forEach(b => {
+    b.onclick = () => { delete ST.approved[u.id + "::" + b.getAttribute("data-unapprove")]; render(); };
+  });
+  document.querySelectorAll("[data-focus]").forEach(b => {
+    b.onclick = () => { const t = document.querySelector("[data-field='" + b.getAttribute("data-focus") + "']"); if(t){ t.focus(); t.select && t.select(); } };
+  });
+  document.querySelectorAll("[data-field]").forEach(n => {
+    n.onchange = () => {
+      const path = n.getAttribute("data-field").split(".");
+      if(path.length === 1) u[path[0]] = n.value; else u[path[0]][path[1]] = n.value;
+      render();
+      if(!u._isNew) toast("Unit updated — <span class='mono'>" + n.getAttribute("data-field") + "</span>",
+        "Every surface reads this one record, so the change is already live on the signed-in article, the signed-out article and Ask Ramp. One edit, every surface.");
+    };
+  });
+  document.querySelectorAll("[data-rm]").forEach(b => {
+    b.onclick = () => {
+      const [d, val] = b.getAttribute("data-rm").split("::");
+      if(u.applicability[d].length === 1){ toast("A dimension can't be empty", "Remove the last value and the unit would have no declared audience. Set it to <b>any</b> instead if it is universal."); return; }
+      u.applicability[d] = u.applicability[d].filter(x => x !== val);
+      render();
+      toast("applicability." + d + " → " + u.applicability[d].join(", "), "Retrieval re-scoped instantly on every surface.");
+    };
+  });
+  document.querySelectorAll("[data-add]").forEach(sel => {
+    sel.onchange = () => {
+      const d = sel.getAttribute("data-add"), val = sel.value; if(!val) return;
+      u.applicability[d] = val === "any" ? ["any"] : u.applicability[d].filter(x => x !== "any").concat([val]);
+      if(val !== "any") u._appConfirmed = true;
+      render();
+      toast("applicability." + d + " → " + u.applicability[d].join(", "), "This is the field the whole system hinges on, so it stays human-owned. AI only cross-checks it against entitlements.");
+    };
+  });
+  const rt = $("#reqtopic");
+  if(rt) rt.onclick = () => toast("New-topic request submitted for approval",
+    "Topics are a <b>controlled vocabulary</b>. AI can classify into existing topics but can never mint one, and neither can an operator unilaterally — a human governance review does.");
+  const pub = $("#pub");
+  if(pub) pub.onclick = () => {
+    u.identity.version++; u.governance.last_reviewed = TODAY; u.identity.last_reviewed_at = TODAY;
+    u.identity.status = "published"; delete u._isNew;
+    render();
+    toast("Published <span class='mono'>" + u.id + "</span> v" + u.identity.version,
+      "<b>version</b> bumped and <b>last_reviewed</b> re-stamped automatically. The unit is live on every surface it applies to — no article was rewritten.");
+  };
+  const aa = $("#approveAll");
+  if(aa) aa.onclick = () => {
+    Object.keys(AI_NOTE).forEach(f => { ST.approved[u.id + "::" + f] = true; });
+    render();
+    toast("All AI drafts approved on " + u.id, "In production this is the catch-up review sprint — AI backfills the metadata, operators verify it in traffic order.");
+  };
+}
+
+/* ══════════ 1b. KNOWLEDGE UNIT REVIEW QUEUE ══════════ */
+function queueHTML(){
+  const sel = QUEUE.find(q => q.id === ST.selQ) || QUEUE[0];
+  ST.selQ = sel ? sel.id : null;
+  const open = QUEUE.filter(q => !q.done);
+
+  let h = "<div class='rq'><div>";
+  h += "<div style='display:flex;gap:9px;align-items:center;margin-bottom:12px;flex-wrap:wrap'>"
+    + "<span class='chip ink'>" + open.length + " open</span>"
+    + "<span class='chip dim'>" + (QUEUE.length - open.length) + " resolved</span>"
+    + "<span class='tiny muted'>prioritised by the integrity engine — every item is a detected signal, not a hunch</span></div>";
+  h += "<div class='legend' style='margin-bottom:14px'>"
+    + "<span class='lg'><span class='dot ai'></span>● AI / system detects</span>"
+    + "<span class='lg'><span class='dot rev'></span>◑ AI drafts the fix → human approves</span>"
+    + "<span class='lg'><span class='dot hum'></span>○ human authors &amp; publishes</span></div>";
+
+  QUEUE.forEach(q => {
+    h += "<button class='qitem p" + q.pri + (q.done ? " resolved" : "") + "' data-q='" + q.id + "' aria-pressed='" + (q.id === ST.selQ) + "'>"
+      + "<div class='top2'><span class='chip " + (q.pri === 1 ? "bad" : q.pri === 2 ? "warn" : "dim") + "'>P" + q.pri + "</span>"
+      + "<span class='chip dim'>" + q.kind + "</span>"
+      + (q.done ? "<span class='chip ok'>resolved</span>" : "")
+      + "<span class='tiny muted' style='margin-left:auto'>" + q.age + "</span></div>"
+      + "<div class='ttl'>" + q.title + "</div>"
+      + "<div class='meta'>" + (q.unit ? "<span class='mono'>" + q.unit + "</span>" : "")
+      + (q.other ? "<span class='mono'>" + q.other + "</span>" : "")
+      + "<span>signal: " + q.signal + "</span></div></button>";
+  });
+  h += "</div><div class='det hi'><div class='box'>";
+  if(sel){
+    h += "<div class='h'>What the AI detected</div><div class='b'>"
+      + "<h4>" + sel.title + "</h4>"
+      + "<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:11px'>"
+      + "<span class='chip " + (sel.pri === 1 ? "bad" : sel.pri === 2 ? "warn" : "dim") + "'>P" + sel.pri + "</span>"
+      + "<span class='chip dim'>" + sel.kind + "</span>"
+      + (sel.unit ? "<span class='chip'>" + kid(sel.unit) + "</span>" : "")
+      + (sel.other ? "<span class='chip'>" + kid(sel.other) + "</span>" : "") + "</div>"
+      + "<div class='tiny' style='line-height:1.6;color:#3d3b33'>" + sel.detected + "</div>";
+    if(sel.diff) h += "<div class='diff'>" + sel.diff.map(d => "<div class='" + d[0] + "'>" + (d[0] === "del" ? "− " : "+ ") + esc(d[1]) + "</div>").join("") + "</div>";
+    h += "<div class='sec-t' style='margin-top:14px'>Proposed resolution<span class='hr'></span></div>"
+      + "<div class='tiny' style='line-height:1.6;color:#3d3b33'>" + sel.fix + "</div>"
+      + "<div class='tiny muted' style='margin-top:9px;display:flex;gap:7px;align-items:center'><span class='dot rev'></span>" + sel.note + "</div>"
+      + "<div style='margin-top:14px;display:flex;gap:8px;flex-wrap:wrap'>"
+      + (sel.done ? "<span class='chip ok'>✓ resolved — unit re-verified &amp; re-published</span>"
+         : "<button class='btn lime' id='resolve'>Approve fix &amp; re-publish</button>"
+           + (sel.unit ? "<button class='btn ghost' data-open='" + sel.unit + "'>Open the unit</button>" : ""))
+      + "</div></div>";
+  } else h += "<div class='b'><div class='empty'>Queue is empty.</div></div>";
+  h += "</div>";
+  h += "<div class='box' style='margin-top:14px'><div class='h'>Integrity engine — always on</div><div class='b tiny' style='line-height:1.6'>"
+    + [["Deprecation ripple", "a unit is deprecated → every unit pointing to it via <code>prerequisite_of</code> auto-flags"],
+       ["Source-of-truth ripple", "a linked policy doc or feature flag changes → all units citing it flag for re-check"],
+       ["Contradiction sweep", "same <code>topic</code> + overlapping applicability + disagreeing content → flag the pair"],
+       ["Downvote / chat-failure spike", "a rise in downvotes or escalations on a unit-derived answer → flag for review"],
+       ["Coverage log", "a query that cites nothing → logged as a demand-ranked content request"]]
+      .map(x => "<div style='display:flex;gap:9px;padding:7px 0;border-top:1px solid var(--line)'><span class='dot ai' style='margin-top:5px'></span><div><b>" + x[0] + "</b><div class='muted' style='margin-top:2px'>" + x[1] + "</div></div></div>").join("")
+    + "</div></div></div></div>";
+  return h;
+}
+function wireQueue(){
+  document.querySelectorAll("[data-q]").forEach(b => { b.onclick = () => { ST.selQ = b.getAttribute("data-q"); render(); }; });
+  document.querySelectorAll("[data-open]").forEach(b => {
+    b.onclick = () => { ST.selUnit = b.getAttribute("data-open"); ST.sub = "kunits"; render(); };
+  });
+  const r = $("#resolve");
+  if(r) r.onclick = () => {
+    const q = QUEUE.find(x => x.id === ST.selQ); if(!q) return;
+    q.done = true;
+    if(q.unit && byId(q.unit)){
+      const u = byId(q.unit);
+      u.governance.verification = "verified";
+      u.governance.last_reviewed = TODAY; u.identity.last_reviewed_at = TODAY;
+      u.identity.version++;
+    }
+    render();
+    toast("Resolved — " + (q.unit || "queue item") + (q.unit ? " re-verified &amp; re-published" : ""),
+      "If a unit was touched, <b>version</b> and <b>last_reviewed</b> re-stamped automatically and every surface picks up the change on its next render.");
+  };
+}
+/* ══════════ 1c. ARTICLE EDITOR ══════════
+   A determined article is a curated package of knowledge units
+   published at a stable URL. Retrieval still decides what applies
+   to each reader; the article decides which units belong in the
+   package at all. */
+
+/* which of an article's units a given persona actually sees */
+function artFor(a, ctx){
+  return a.units.map(id => byId(id)).filter(u => u
+    && u.identity.status === "published" && !u.relationships.superseded_by
+    && DIMS.every(d => dimMatch(u.applicability[d], ctx[d]).pass));
+}
+function allPersonas(){
+  const out = [];
+  DIM_VALUES.role.forEach(r => DIM_VALUES.tier.forEach(t => DIM_VALUES.region.forEach(g => out.push({role:r, tier:t, region:g}))));
+  return out;
+}
+
+function articleHTML(){
+  const a = artById(ST.selArt) || ARTICLES[0];
+  ST.selArt = a.id;
+
+  /* left: article list */
+  let list = "<div class='alist hi'>"
+    + "<div class='lhead'><span class='n'>Determined articles</span>"
+    + "<span class='mono tiny muted' style='margin-left:auto'>" + ARTICLES.length + "</span></div>"
+    + "<button class='btn sm lime' id='newArt' style='width:100%;margin-bottom:9px'>＋ New determined article</button>";
+  ARTICLES.forEach(x => {
+    const live = artFor(x, {role:"cardholder", tier:"base", region:"us"}).length;
+    list += "<button class='a' data-selart='" + x.id + "' aria-pressed='" + (x.id === a.id) + "'>"
+      + "<span class='id'>" + x.id + "</span><span class='ti'>" + esc(x.title) + "</span>"
+      + "<span class='mt'><span class='chip " + (x.status === "published" ? "ok" : "bad") + "' style='font-size:9.5px;padding:1px 6px'>" + x.status + "</span>"
+      + "<span>" + x.units.length + " units</span>"
+      + (x.metrics ? "<span>" + (x.metrics.views / 1000).toFixed(1) + "k views</span>" : "<span>new</span>") + "</span></button>";
+  });
+  list += "<div class='tiny muted' style='padding:10px 4px 2px;line-height:1.45;border-top:1px solid var(--line);margin-top:8px'>"
+    + "Only <b>" + ARTICLES.length + " articles</b> for " + DATA.length + " units. Everything not packaged here is answered on demand by Ask Ramp — that is the point of deciding.</div></div>";
+
+  /* centre: the record */
+  const units = a.units.map(id => byId(id)).filter(Boolean);
+  const unpub = units.filter(u => u.identity.status !== "published");
+  const errs = [];
+  if(!a.title.trim()) errs.push("<b>Title is required.</b>");
+  if(!a.owner) errs.push("<b>Owner is required</b> — a determined article is a maintenance commitment, so someone owns it.");
+  if(!a.units.length) errs.push("<b>No units yet</b> — an article is nothing but the units it packages.");
+  if(unpub.length) errs.push("<b>" + unpub.length + " unit" + (unpub.length > 1 ? "s are" : " is") + " not published:</b> " + unpub.map(u => "<code>" + u.id + "</code>").join(", ") + ". A determined article can't ship pointing at a draft.");
+
+  let form = "<div class='form'><div class='form-h'>"
+    + "<span class='id'>" + a.id + "</span>"
+    + "<span class='chip dim'>v" + a.version + "</span>"
+    + "<span class='chip " + (a.status === "published" ? "ok" : "bad") + "'>" + a.status + "</span>"
+    + (a.metrics ? "<span class='chip lime'>" + a.metrics.views.toLocaleString() + " views / 30d</span>"
+        + "<span class='chip dim'>" + Math.round(a.metrics.deflect * 100) + "% self-served</span>" : "")
+    + "</div>";
+
+  form += "<div class='fs'><div class='fs-t'>The package<span class='hr'></span></div>"
+    + "<div class='f'><label><span class='dot hum'></span><span>title</span><span class='own'>human</span></label>"
+    + "<input type='text' data-afield='title' value=\"" + esc(a.title) + "\"></div>"
+    + "<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>"
+    + "<div class='f'><label><span class='dot rev'></span><span>topic</span><span class='own'>AI → human</span></label>"
+    + "<div class='vocab'><select data-afield='topic'>" + TOPIC_VOCAB.map(t => "<option" + (a.topic === t ? " selected" : "") + ">" + t + "</option>").join("")
+    + "</select><span class='lock'>🔒 locked</span></div></div>"
+    + "<div class='f'><label><span class='dot hum'></span><span>status</span><span class='own'>human</span></label>"
+    + "<select data-afield='status'>" + ["published", "draft", "retired"].map(x => "<option" + (a.status === x ? " selected" : "") + ">" + x + "</option>").join("") + "</select></div>"
+    + "</div></div>";
+
+  /* the units in this article */
+  form += "<div class='fs'><div class='fs-t'>Units in this article<span class='hr'></span>"
+    + "<span class='chip dim'>" + a.units.length + " unit" + (a.units.length === 1 ? "" : "s") + "</span></div><div class='useq'>";
+  if(!units.length){
+    form += "<div class='empty'>No units yet.<br><span class='tiny'>Add existing units, or write a new one in the context of this article.</span></div>";
+  }
+  units.forEach((u, i) => {
+    form += "<div class='urow" + (u.identity.status !== "published" ? " draftu" : "") + "'>"
+      + "<div class='body'><div class='h'>" + esc(u.canonical_question || "— untitled draft —") + "</div>"
+      + "<div class='s'>" + esc(u.content.short_answer.replace(/<[^>]*>/g, "")) + "</div>"
+      + "<div class='m'>" + kid(u.id)
+      + DIMS.map(d => "<span class='am " + (u.applicability[d].indexOf("any") > -1 ? "wild" : "hit") + "'>" + d + ": " + u.applicability[d].map(vlab).join("/") + "</span>").join("")
+      + (u.identity.status !== "published" ? "<span class='chip bad'>" + u.identity.status + "</span>" : "")
+      + "</div></div>"
+      + "<div class='acts'>"
+      + "<button class='del' data-rmu='" + u.id + "' title='Remove from this article'>×</button>"
+      + "</div></div>";
+  });
+  form += "</div>";
+
+  const addable = DATA.filter(x => a.units.indexOf(x.id) === -1 && !x.relationships.superseded_by);
+  form += "<div class='addrow'>"
+    + "<select class='psel' id='addU' style='min-width:230px'><option value=''>＋ add an existing unit…</option>"
+    + [T_NOTIF, T_LOGIN, T_BILL].map(t => {
+        const g = addable.filter(x => x.identity.id_topic === t);
+        return g.length ? "<optgroup label='" + t + "'>" + g.map(x => "<option value='" + x.id + "'>" + esc((x.canonical_question || x.id).slice(0, 62)) + "</option>").join("") + "</optgroup>" : "";
+      }).join("")
+    + "</select>"
+    + "<button class='btn sm lime' id='newInArt'>✎ Write a new unit for this article</button>"
+    + "<span class='tiny muted'>opens the unit editor with this article's topic pre-set, and adds it to this article</span></div>";
+  form += "</div>";
+
+  /* governance — at the bottom, same as the unit editor */
+  form += "<div class='fs'><div class='fs-t'>Governance<span class='hr'></span>"
+    + "<span class='tiny muted' style='text-transform:none;letter-spacing:0'>accountability &amp; freshness</span></div>"
+    + "<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>"
+    + "<div class='f'><label><span class='dot hum'></span><span>owner</span><span class='own'>human</span></label>"
+    + "<input type='text' data-afield='owner' value=\"" + esc(a.owner) + "\">"
+    + "<div class='hint'>Owns the article, not the claims — each unit keeps its own owner.</div></div>"
+    + "<div class='f ro'><label><span class='dot ai'></span><span>last_reviewed</span><span class='own'>AI / system</span></label>"
+    + "<input type='text' value='" + a.last_reviewed + "' readonly>"
+    + "<div class='hint'>Re-stamped on publish.</div></div></div>"
+    + "<div class='tiny muted'>The article inherits every unit's freshness signal: if any unit in it flags to the review queue, this page flags with it. That's why a page is a cost.</div></div>";
+
+  form += "<div class='pubbar'><div style='flex:1;min-width:260px'>"
+    + "<div class='val " + (errs.length ? "" : "ok") + "'>"
+    + "<div class='t'>" + (errs.length ? "✕ Cannot publish — " + errs.length + " blocker" + (errs.length > 1 ? "s" : "") : "✓ Ready to publish") + "</div>"
+    + (errs.length ? "<ul>" + errs.map(e => "<li>" + e + "</li>").join("") + "</ul>"
+      : "<div class='tiny' style='margin-top:5px;color:#136c4a'>Titled, owned, and every unit in it is published.</div>")
+    + "</div></div>"
+    + "<button class='btn " + (errs.length ? "" : "lime") + "' id='pubArt' " + (errs.length ? "disabled" : "") + ">Publish v" + (a.version + 1) + "</button>"
+    + "</div></div>";
+
+  /* right: persona preview */
+  const ctx = ST.pvCtx;
+  const seen = artFor(a, ctx);
+  const PSEG = {role:DIM_VALUES.role, tier:DIM_VALUES.tier, region:DIM_VALUES.region};
+  let side = "<div class='pvbox'><div class='pv'>"
+    + "<div class='h'>Reader preview<span style='margin-left:auto;font-weight:600;letter-spacing:0;text-transform:none;font-size:10.5px;opacity:.8'>"
+    + seen.length + " of " + a.units.length + " units</span></div>"
+    + "<div class='pvctx'>"
+    + DIMS.map(d => "<div class='row'><span>" + d + "</span><div class='seg lime xs'>"
+        + PSEG[d].map(v => "<button data-pv='" + d + "::" + v + "' aria-pressed='" + (ctx[d] === v) + "'>" + vlab(v).replace(" (domestic)", "").replace(" / Owner", "") + "</button>").join("")
+        + "</div></div>").join("")
+    + "</div><div class='b'><div class='pvart'>"
+    + "<h4>" + esc(a.title || "— untitled —") + "</h4>"
+    + "<div class='pers' style='margin-bottom:11px;padding:7px 10px'><span class='k'>Personalized for</span>"
+    + "<span class='v' style='font-size:11px'>" + DIMS.map(d => vlab(ctx[d])).join(" · ") + "</span></div>";
+  if(seen.length){
+    seen.forEach(u => {
+      side += "<div class='sec'><h5>" + esc(u.canonical_question) + "</h5>"
+        + "<p>" + u.content.short_answer + "</p>"
+        + "<div class='tagline'>" + kid(u.id)
+        + "<span class='chip " + (DIMS.some(d => u.applicability[d].indexOf("any") === -1) ? "lime" : "dim") + "' style='font-size:9.5px;padding:1px 6px'>"
+        + (DIMS.some(d => u.applicability[d].indexOf("any") === -1)
+            ? "scoped: " + DIMS.filter(d => u.applicability[d].indexOf("any") === -1).join(" + ")
+            : "universal") + "</span></div></div>";
+    });
+  } else {
+    side += "<div class='empty' style='padding:16px'>This reader sees <b>nothing</b>.<br><span class='tiny'>Every unit in this article is scoped away from them. Either that's intended, or the article needs a universal section.</span></div>";
+  }
+  side += "</div></div></div></div>";
+
+  return "<div class='aed'>" + list + "<div>" + form + "</div>" + side + "</div>";
+}
+
+function wireArticle(){
+  const a = artById(ST.selArt);
+  document.querySelectorAll("[data-selart]").forEach(b => { b.onclick = () => { ST.selArt = b.getAttribute("data-selart"); render(); }; });
+  const na = $("#newArt"); if(na) na.onclick = () => {
+    const n = {id:"ART-NEW-" + (ARTICLES.length + 1), title:"", topic:TOPIC_VOCAB[0], slug:"", status:"draft",
+      owner:"", version:0, last_reviewed:TODAY, why:[], rationale:"", units:[], metrics:null};
+    ARTICLES.push(n); ST.selArt = n.id; render();
+    toast("New determined article",
+      "Give it a title and an owner, then add the units it should package. Anything that doesn't need a page is better left to Ask Ramp.");
+  };
+  document.querySelectorAll("[data-afield]").forEach(n => {
+    n.onchange = () => {
+      const f = n.getAttribute("data-afield");
+      a[f] = n.value;
+      if(f === "title") a.slug = slug(n.value);
+      render();
+    };
+  });
+  document.querySelectorAll("[data-rmu]").forEach(b => {
+    b.onclick = () => {
+      const id = b.getAttribute("data-rmu");
+      a.units = a.units.filter(x => x !== id);
+      render();
+      toast("Removed from " + a.id, "The unit itself is untouched — it stays in the store and Ask Ramp keeps citing it. Only the package changed.");
+    };
+  });
+  const au = $("#addU"); if(au) au.onchange = () => {
+    if(!au.value) return;
+    a.units.push(au.value); render();
+    toast("Added " + au.value + " to " + a.id, "Reuse is the whole economy here: one unit can sit in several articles and still be edited once.");
+  };
+  const nia = $("#newInArt"); if(nia) nia.onclick = () => {
+    const n = newUnit(a.topic, a.id);
+    ST.selUnit = n.id; ST.returnArt = a.id; ST.sub = "kunits"; render();
+    toast("New unit for “" + esc(a.title || a.id) + "”",
+      "You're authoring inside the article's context — the topic is pre-set and it's already attached. AI stays locked until you've written the claim and declared who it applies to.");
+  };
+  document.querySelectorAll("[data-pv]").forEach(b => {
+    b.onclick = () => { const [d, v] = b.getAttribute("data-pv").split("::"); ST.pvCtx[d] = v; render(); };
+  });
+  document.querySelectorAll("[data-pvset]").forEach(b => {
+    b.onclick = () => {
+      const [r, t, g] = b.getAttribute("data-pvset").split("::");
+      ST.pvCtx = {role:r, tier:t, region:g}; render();
+    };
+  });
+  const pa = $("#pubArt"); if(pa) pa.onclick = () => {
+    a.version++; a.status = "published"; a.last_reviewed = TODAY;
+    render();
+    toast("Published <span class='mono'>" + a.id + "</span> v" + a.version,
+      "Live on the signed-in and signed-out help centers, filtered per reader. Ask Ramp was already citing these units — the page adds discovery, not knowledge.");
+  };
+}
+
+/* ══════════ 1d. ARTICLE REVIEWS ══════════
+   AI doesn't write articles here. It watches inbound Ask Ramp
+   chats, cross-references what already exists in Ramp's help
+   center and what's filed as units, and surfaces the *decision*:
+   does this theme deserve a pre-packaged article, or is chat
+   enough? The operator decides; everything undecided defaults
+   to chat, not to a page.                                       */
+function reviewsHTML(){
+  const sel = ART_CANDIDATES.find(c => c.id === ST.selCand) || ART_CANDIDATES[0];
+  ST.selCand = sel ? sel.id : null;
+  const open = ART_CANDIDATES.filter(c => !c.decision);
+  const built = ART_CANDIDATES.filter(c => c.decision === "article").length;
+  const left = ART_CANDIDATES.filter(c => c.decision === "chat").length;
+
+  let h = "<div class='arv'><div>";
+  h += "<div style='display:flex;gap:9px;align-items:center;margin-bottom:12px;flex-wrap:wrap'>"
+    + "<span class='chip ink'>" + open.length + " to decide</span>"
+    + "<span class='chip lime'>" + built + " → article</span>"
+    + "<span class='chip dim'>" + left + " → Ask Ramp only</span>"
+    + "<span class='tiny muted'>learned from " + ART_CANDIDATES.reduce((s, c) => s + c.chats, 0).toLocaleString()
+    + " inbound chats in 30 days, cross-referenced against Ramp's existing help center</span></div>";
+
+  ART_CANDIDATES.forEach(c => {
+    const rec = c.decision || c.rec;
+    h += "<button class='acand rec-" + (c.kind === "retire" ? "retire" : rec === "article" ? "article" : "chat") + (c.decision ? " decided" : "")
+      + "' data-cand='" + c.id + "' aria-pressed='" + (c.id === ST.selCand) + "'>"
+      + "<div class='top2'>"
+      + "<span class='chip " + (c.kind === "retire" ? "bad" : c.rec === "article" ? "lime" : "dim") + "'>"
+      + (c.kind === "retire" ? "retire an existing article" : c.rec === "article" ? "AI: needs an article" : "AI: chat is enough") + "</span>"
+      + (c.existing ? "<span class='chip warn'>exists today, " + (c.unitsHave ? c.unitsHave + " units filed" : "0 units filed") + "</span>"
+                    : "<span class='chip dim'>no article today</span>")
+      + (c.decision ? "<span class='chip ok'>decided: " + (c.decision === "article" ? "build it" : "Ask Ramp only") + "</span>" : "")
+      + "<span class='tiny muted' style='margin-left:auto'>" + c.trend + " / 30d</span></div>"
+      + "<div class='th'>" + esc(c.theme) + "</div>"
+      + "<div class='sig'>"
+      + "<div><b>" + c.chats.toLocaleString() + "</b><span>chats</span></div>"
+      + "<div><b>" + c.turns.toFixed(1) + "</b><span>turns to resolve</span></div>"
+      + "<div><b>" + Math.round(c.escalated * 100) + "%</b><span>escalated</span></div>"
+      + "<div><b>" + c.unitsHave + " / " + c.unitsNeed + "</b><span>units filed</span></div>"
+      + "</div></button>";
+  });
+  h += "</div>";
+
+  h += "<div class='det hi'><div class='box'>";
+  if(sel){
+    h += "<div class='h'>What the AI is seeing</div><div class='b'>"
+      + "<h4>" + esc(sel.theme) + "</h4>"
+      + "<div style='display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 12px'>"
+      + "<span class='chip " + (sel.kind === "retire" ? "bad" : sel.rec === "article" ? "lime" : "dim") + "'>"
+      + "recommends: " + (sel.kind === "retire" ? "retire the page" : sel.rec === "article" ? "build a determined article" : "no article — Ask Ramp only") + "</span>"
+      + (sel.existing ? "<span class='chip warn'>▤ " + esc(sel.existing) + "</span>" : "") + "</div>"
+      + "<div class='eyebrow' style='margin-bottom:6px'>Signal from the chats</div>"
+      + "<div class='tiny' style='line-height:1.6;color:#3d3b33'>" + sel.detected + "</div>"
+      + "<div class='eyebrow' style='margin:12px 0 6px'>Cross-referenced against what exists</div>"
+      + "<div class='tiny' style='line-height:1.6;color:#3d3b33'>" + sel.ai + "</div>";
+
+    h += "<div class='eyebrow' style='margin:14px 0 4px'>Article or chat — the framework</div>"
+      + "<div class='frame'>"
+      + "<div class='col pro'><div class='ct'>Reasons to package it</div>"
+      + Object.keys(WHY).filter(k => WHY[k].pro).map(k =>
+          "<div class='i " + (sel.why.indexOf(k) > -1 ? "on" : "off") + "'><b>" + (sel.why.indexOf(k) > -1 ? "✓ " : "· ") + WHY[k].t + "</b>" + WHY[k].d + "</div>").join("")
+      + "</div>"
+      + "<div class='col con'><div class='ct'>Reasons to leave it to chat</div>"
+      + Object.keys(WHY).filter(k => !WHY[k].pro).map(k =>
+          "<div class='i " + (sel.why.indexOf(k) > -1 ? "on" : "off") + "'><b>" + (sel.why.indexOf(k) > -1 ? "✓ " : "· ") + WHY[k].t + "</b>" + WHY[k].d + "</div>").join("")
+      + "</div></div>";
+
+    h += "<div class='dec'>";
+    if(sel.decision){
+      h += "<span class='chip ok'>✓ decided — " + (sel.decision === "article" ? "determined article created as a draft" : "left to Ask Ramp, no page") + "</span>"
+        + (sel.decision === "article" && sel.artId ? "<button class='btn sm ghost' data-goart2='" + sel.artId + "'>Open in the Article Editor →</button>" : "")
+        + "<button class='btn sm ghost' id='undo'>Undo</button>";
+    } else if(sel.kind === "retire"){
+      h += "<button class='btn lime' id='decChat'>Retire the article, keep the units</button>"
+        + "<button class='btn ghost' id='decArt'>Keep the article</button>";
+    } else {
+      h += "<button class='btn " + (sel.rec === "article" ? "lime" : "ghost") + "' id='decArt'>Build a determined article</button>"
+        + "<button class='btn " + (sel.rec === "chat" ? "lime" : "ghost") + "' id='decChat'>Leave it to Ask Ramp</button>";
+    }
+    h += "</div>"
+      + "<div class='tiny muted' style='margin-top:13px;padding-top:11px;border-top:1px dashed var(--line);line-height:1.5'>"
+      + "AI can rank the demand and tell you what already exists — it cannot know whether a reader needs a walk-through, a citable page, or just the fact. "
+      + "That judgement is the operator's whole job in this model, and it's a far smaller job than writing " + ART_CANDIDATES.length + " articles.</div></div>";
+  } else h += "<div class='b'><div class='empty'>Nothing to decide.</div></div>";
+  h += "</div>";
+
+  h += "<div class='box' style='margin-top:14px'><div class='h'>How AI finds these</div><div class='b tiny' style='line-height:1.6'>"
+    + [["Cluster the chats", "group 30 days of Ask Ramp queries into themes by intent, not keywords"],
+       ["Measure the friction", "turns to resolve, escalation rate and repeat-asker rate per theme — a theme that takes 5 turns is a theme with a missing shape"],
+       ["Diff against what exists", "match each theme to Ramp's current help-center articles <i>and</i> to filed knowledge units, so “covered” and “published” are tracked separately"],
+       ["Detect the shape", "sequential, comparative or single-fact — inferred from how the successful chat sessions unfolded"],
+       ["Surface, don't decide", "rank by demand × friction and hand the operator the call"]]
+      .map((x, i) => "<div style='display:flex;gap:9px;padding:7px 0;border-top:1px solid var(--line)'>"
+        + "<span class='mono' style='font-size:9px;font-weight:700;background:var(--ink);color:#fff;border-radius:4px;padding:1px 4px;height:15px;margin-top:3px'>" + (i + 1) + "</span>"
+        + "<div><b>" + x[0] + "</b><div class='muted' style='margin-top:2px'>" + x[1] + "</div></div></div>").join("")
+    + "</div></div></div></div>";
+  return h;
+}
+
+function wireReviews(){
+  const c = ART_CANDIDATES.find(x => x.id === ST.selCand);
+  document.querySelectorAll("[data-cand]").forEach(b => { b.onclick = () => { ST.selCand = b.getAttribute("data-cand"); render(); }; });
+  document.querySelectorAll("[data-goart2]").forEach(b => { b.onclick = () => { ST.selArt = b.getAttribute("data-goart2"); ST.sub = "articles"; render(); }; });
+  const da = $("#decArt"); if(da) da.onclick = () => {
+    if(c.kind === "retire"){
+      c.decision = "article"; render();
+      toast("Kept — " + esc(c.theme), "Recorded as a deliberate decision with a date, so the next review knows this was looked at rather than missed.");
+      return;
+    }
+    c.decision = "article";
+    const cls = classifyIntent(c.theme);
+    const n = {id:"ART-" + slug(c.theme).toUpperCase().slice(0, 14), title:c.theme, topic:cls ? cls.topic : TOPIC_VOCAB[3],
+      slug:slug(c.theme), status:"draft", owner:"", version:0, last_reviewed:TODAY,
+      why:c.why.filter(k => WHY[k].pro), rationale:"Created from an AI-surfaced chat gap: " + c.chats.toLocaleString()
+        + " chats / 30d, " + c.turns.toFixed(1) + " turns to resolve, " + Math.round(c.escalated * 100) + "% escalated.",
+      units:[], metrics:null};
+    ARTICLES.push(n); c.artId = n.id;
+    render();
+    toast("Draft article created — " + esc(c.theme),
+      "<b>" + c.unitsNeed + " units to write.</b> It can't publish until every unit in it is published, so the article can never ship ahead of the knowledge.");
+  };
+  const dc = $("#decChat"); if(dc) dc.onclick = () => {
+    c.decision = "chat";
+    if(c.kind === "retire"){
+      const ex = ARTICLES.find(a => a.title === c.existing);
+      if(ex) ex.status = "retired";
+      render();
+      toast("Retired — the units stay",
+        "The page is gone from the review burden; all " + c.unitsHave + " units remain in the store and Ask Ramp keeps citing them. <b>No knowledge was lost.</b>");
+      return;
+    }
+    render();
+    toast("Left to Ask Ramp — " + esc(c.theme),
+      "No page to write, no page to maintain, no page to go stale. " + c.chats.toLocaleString() + " chats a month still get an answer, cited from "
+      + (c.unitsHave || c.unitsNeed) + " unit" + ((c.unitsHave || c.unitsNeed) > 1 ? "s" : "") + ".");
+  };
+  const un = $("#undo"); if(un) un.onclick = () => {
+    if(c.decision === "article" && c.artId){ ARTICLES = ARTICLES.filter(a => a.id !== c.artId); delete c.artId; }
+    if(c.decision === "chat" && c.kind === "retire"){ const ex = ARTICLES.find(a => a.title === c.existing); if(ex) ex.status = "published"; }
+    c.decision = null; render();
+  };
+}
+
+render();
+</script>
+</body>
+</html>

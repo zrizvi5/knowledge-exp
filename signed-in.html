@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Help Center · signed in — A Better Knowledge Experience</title>
+<link rel="stylesheet" href="shared/app.css">
+</head>
+<body>
+<main class="tight"><section class="view on" id="view"></section></main>
+
+<script src="shared/data.js"></script>
+<script src="shared/engine.js"></script>
+<script src="shared/ui.js"></script>
+<script>
+/* ══════════════════════════════════════════════════════════════
+   VIEW 2 — HELP CENTER, SIGNED IN
+   The only surface with the user-context switcher: this is the
+   surface whose whole argument is "we know who they are".
+   Authentication is assumed, so there is no auth toggle.
+   Nothing about the underlying records is exposed to the reader.
+   ══════════════════════════════════════════════════════════════ */
+
+const ST = {
+  ctx:{role:"cardholder", tier:"base", region:"us"},
+  topic:T_NOTIF,
+  flatOpen:false,
+  alt:{},        // which other-persona views the reader has opened
+  prev:{}
+};
+
+chrome("signedin");
+
+/* ── the signed-in user switcher ────────────────────────────── */
+const SEGS = {
+  role:[["cardholder","Cardholder"],["admin","Admin"],["bookkeeper","Bookkeeper"]],
+  tier:[["base","Base"],["plus","Plus"]],
+  region:[["us","US"],["international","International"]]
+};
+function renderPersona(){
+  const box = $("#pbar-in");
+  box.innerHTML = "<div class='pbar-lab'><b>Signed-in user</b><span>the page assembles for this person</span></div>"
+    + DIMS.map(d => "<div class='pg'><label>" + DIM_LABEL[d] + "</label><div class='seg lime' id='c-" + d + "'></div></div>").join("")
+    + "<div class='tiny muted' style='margin-left:auto;max-width:206px;line-height:1.35'>Change any control — the page recomposes instantly.</div>";
+  DIMS.forEach(d => {
+    const seg = $("#c-" + d);
+    SEGS[d].forEach(([v, label]) => {
+      const b = el("button", "", label);
+      b.setAttribute("aria-pressed", String(ST.ctx[d] === v));
+      b.onclick = () => setCtx(d, v);
+      seg.appendChild(b);
+    });
+  });
+}
+function setCtx(d, v){
+  if(ST.ctx[d] === v) return;
+  ST.ctx[d] = v; ST.alt = {};
+  renderPersona();
+  const bar = $("#pbar-in");
+  bar.classList.remove("pflash"); void bar.offsetWidth; bar.classList.add("pflash");
+  render();
+}
+
+/* ── the page ───────────────────────────────────────────────── */
+function render(){
+  const topic = ST.topic;
+  const res = retrieve("", ST.ctx, {mode:"article", topic:topic});
+  const p = pageMeta(topic);
+
+  /* Retrieval decides which pieces apply to this reader; the
+     determined article decides which pieces are in the package.
+     Render in the article's own order so this page and the
+     Article Editor's reader preview always agree. */
+  const art = ARTICLES.find(a => a.topic === topic && a.status !== "retired");
+  const seq = art
+    ? res.ranked.slice().sort((x, y) => {
+        const i = art.units.indexOf(x.u.id), j = art.units.indexOf(y.u.id);
+        return (i === -1 ? 999 : i) - (j === -1 ? 999 : j);
+      })
+    : res.ranked;
+
+  let h = "<div class='hc'>" + navHTML(topic, ST.ctx, true) + "<div class='art'>";
+
+  h += "<div class='crumb'><b>Ramp Help Center</b><span>›</span>"
+    + p.crumb.map(c => "<span>" + c + "</span>").join("<span>›</span>") + "</div>";
+  h += "<h1>" + esc(p.title) + "</h1>";
+  h += "<div class='subrow'>"
+    + (ST.ctx.tier === "plus" ? "<span class='chip lime'>Plus</span>" : "<span class='chip dim'>Base</span>")
+    + "<span class='chip dim'>" + topic + "</span>"
+    + "<span class='tiny muted'>Last updated " + (art ? art.last_reviewed : "—") + "</span></div>";
+
+  h += "<div class='pers'><span class='k'>Personalized for</span>"
+    + "<span class='v'>" + DIMS.map(d => vlab(ST.ctx[d])).join(" · ") + "</span>"
+    + "<span class='arrow'>everything below applies to you</span></div>";
+
+  h += "<div style='display:flex;gap:8px;align-items:center;margin-bottom:18px;flex-wrap:wrap'>"
+    + "<button class='btn sm ghost' id='flatT'>" + (ST.flatOpen ? "▾ Hide" : "▸ See") + " the old flat article</button>"
+    + "<span class='tiny muted'>the dense, everyone-at-once original this page replaces</span></div>";
+
+  if(ST.flatOpen && FLAT[topic]){
+    h += "<div class='flat-art'><h4>Before — one flat article, every audience at once</h4>" + FLAT[topic]
+      + "<div class='tiny' style='margin-top:11px;padding-top:10px;border-top:1px dashed var(--hi-line)'>"
+      + "<b>Highlighted</b> = a fork on “if / unless / depending on” plus a role, plan or region. "
+      + "Each one is a place the reader has to work out whether the sentence is about them.</div></div>";
+  }
+
+  if(seq.length){
+    seq.forEach((c, i) => { h += blockHTML(c, true, i); });
+  } else {
+    h += "<div class='empty'>We don't have anything on this topic yet.<br>"
+      + "<span class='tiny'>Ask Ramp can still try, and the question gets logged so it gets written.</span></div>";
+  }
+
+  /* ── other personas, on request ─────────────────────────── */
+  const groups = {};
+  res.pool.filter(c => !c.pass).forEach(c => {
+    const key = DIMS.filter(d => !c.dim[d].pass).map(d => c.u.applicability[d].map(vlab).join(" or ")).join(" + ");
+    (groups[key] = groups[key] || []).push(c);
+  });
+  const keys = Object.keys(groups);
+  if(keys.length){
+    h += "<div class='alt'>"
+      + "<div class='t'>Looking for something else?</div>"
+      + "<div class='s'>Parts of this topic only apply to other roles, plans or regions, so they aren't on your page. "
+      + "Open one if you need it — for instance to check what a teammate can do.</div>"
+      + "<div class='altrow'>"
+      + keys.map(k => "<button class='altbtn' data-alt=\"" + esc(k) + "\" aria-pressed='" + (!!ST.alt[k]) + "'>"
+          + "<span class='pm'>" + (ST.alt[k] ? "−" : "+") + "</span>" + esc(k) + "</button>").join("")
+      + "</div>";
+    keys.filter(k => ST.alt[k]).forEach(k => {
+      h += "<div class='altsec'><div class='lab'>For " + esc(k) + "<span class='hr'></span></div>"
+        + groups[k].map((c, i) => blockHTML(c, true, "alt-" + slug(k) + "-" + i)).join("")
+        + "</div>";
+    });
+    h += "</div>";
+  }
+
+  h += "</div>";
+
+  h += "<div class='toc hi'><div class='t'>On this page</div>"
+    + seq.map((c, i) => "<a href='#sec-" + i + "'>" + esc(c.u.canonical_question) + "</a>").join("")
+    + "</div></div>";
+
+  $("#view").innerHTML = h;
+
+  $("#flatT").onclick = () => { ST.flatOpen = !ST.flatOpen; render(); };
+  document.querySelectorAll("[data-topic]").forEach(a => {
+    a.onclick = e => { e.preventDefault(); ST.topic = a.getAttribute("data-topic"); ST.alt = {}; render(); };
+  });
+  document.querySelectorAll("[data-alt]").forEach(b => {
+    b.onclick = () => { const k = b.getAttribute("data-alt"); ST.alt[k] = !ST.alt[k]; render(); };
+  });
+  animateEnter("#view", seq.map(c => bkey(c.u)), ST.prev);
+}
+
+renderPersona();
+render();
+</script>
+</body>
+</html>

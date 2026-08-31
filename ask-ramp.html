@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask Ramp · RAG inspector — A Better Knowledge Experience</title>
+<link rel="stylesheet" href="shared/app.css">
+</head>
+<body>
+<main class="tight"><section class="view on" id="view"></section></main>
+
+<script src="shared/data.js"></script>
+<script src="shared/engine.js"></script>
+<script src="shared/ui.js"></script>
+<script>
+/* ══════════════════════════════════════════════════════════════
+   VIEW 4 — ASK RAMP · RAG INSPECTOR
+   No global context switcher. The session's user context is part
+   of query understanding, so it lives inside step ① where the
+   retriever actually reads it.
+   ══════════════════════════════════════════════════════════════ */
+
+const ST = {
+  ctx:{role:"cardholder", tier:"base", region:"us"},
+  chat:null,
+  chatQuery:"",
+  naive:false
+};
+
+chrome("ask");
+
+/* ── seeded demos. `ctx` presets let one click set up the
+      session state a given guardrail needs. ─────────────────── */
+const DEMOS = [
+  {q:"How do I manage my notifications?",                tag:"role-driven"},
+  {q:"How long until my vendor gets paid?",              tag:"region-driven"},
+  {q:"I can't log in",                                   tag:"signed-out visitor", ctx:{role:null, tier:null, region:null}},
+  {q:"How long does ACH take?",                          tag:"superseded unit"},
+  {q:"What's the fastest way to pay a domestic vendor?",  tag:"genuine tie"},
+  {q:"How do I schedule a custom spend report?",           tag:"prerequisite ordering", ctx:{role:"admin", tier:"plus", region:"us"}},
+  {q:"How do I dispute a chargeback on my card?",         tag:"nothing found"}
+];
+
+/* deliberately-bad answers a naïve RAG over flat articles would give */
+const NAIVE = [
+  {m:/notif|alert|digest|email/i, txt:
+   "You can manage your notification preferences in Ramp. <span class='blend'>Cardholders can set preferences for receipts, approvals and Bill Pay reminders, and admins, card managers and business owners can manage the email digest (daily or weekly), savings insights, spend reports and missing-item alerts. You can also set up the Slack integration to receive alerts in Slack.</span> All notifications can be turned off from My Settings.",
+   flags:[["x","One chunk blends <b>Cardholder</b> and <b>Admin</b> guidance — a cardholder is told they can configure company spend reports and install Slack. They can't."],
+          ["x","<b>Fabricated closing claim:</b> “All notifications can be turned off” — the source says some are legally mandatory. No citation, so nothing caught it."],
+          ["x","No applicability metadata existed, so nothing could be filtered by role."]]},
+  {m:/ach|how long|paid|vendor|payment|wire|fast/i, txt:
+   "Ramp offers several bill payment methods. <span class='stale'>ACH bill payments take 3–7 business days to reach your vendor.</span> <span class='blend'>International wires in USD are also available, and you can pay by card to earn cashback.</span> Same-day ACH is not available.",
+   flags:[["x","<b>Stale fact served:</b> the 3–7 day chunk scored highest on text similarity. Nothing in a flat article records that it was replaced by a 2–5 day version."],
+          ["x","Contradicts the current unit <i>and</i> itself — “same-day ACH is not available” was true two versions ago."],
+          ["x","Domestic and international timelines blended into one answer regardless of the reader's region."]]},
+  {m:/log ?in|password|sso|mfa|passkey|sign ?in|lock/i, txt:
+   "To troubleshoot login issues, first make sure you're using the correct login method. <span class='blend'>Reset your password, check the SSO providers on your login screen (Google, Okta, Microsoft Entra, OneLogin, JumpCloud), request a new authenticator app, change your MFA phone number, and review the error message table. Admins can re-activate a deactivated user from People.</span>",
+   flags:[["x","Six unrelated situations returned at once — the same wall of prose the user was already failing to self-filter."],
+          ["x","<b>Admin-only guidance</b> served to someone who is, by definition, locked out and unidentified — they cannot re-activate their own account."],
+          ["x","No disambiguating question, because there is no metadata to disambiguate on."]]},
+  {m:/.*/, txt:
+   "Based on the Ramp help center, <span class='blend'>here is some related information that may partially address your question.</span> <span class='stale'>Please refer to the article for details.</span>",
+   flags:[["x","Nothing relevant was retrieved, but a naïve pipeline still generates prose — the classic silent hallucination."],
+          ["x","No coverage gap is logged, so the content team never learns the question was asked."]]}
+];
+const naiveFor = q => (NAIVE.find(n => n.m.test(q)) || NAIVE[NAIVE.length - 1]);
+
+/* ── inline session context (part of query understanding) ─── */
+const CSEG = {
+  role:[["cardholder","Cardholder"],["admin","Admin"],["bookkeeper","Bookkeeper"],[null,"Unknown"]],
+  tier:[["base","Base"],["plus","Plus"],[null,"Unknown"]],
+  region:[["us","US"],["international","Intl"],[null,"Unknown"]]
+};
+function ctxInline(){
+  return "<div class='ctxi'>" + DIMS.map(d =>
+    "<div class='ctxg'><span>" + d + "</span><div class='seg lime xs'>"
+    + CSEG[d].map(([v, l]) => "<button data-ctx='" + d + "::" + (v === null ? "" : v) + "' aria-pressed='" + (ST.ctx[d] === v) + "'"
+        + (v === null ? " class='unk'" : "") + ">" + l + "</button>").join("")
+    + "</div></div>").join("")
+  + "<span class='chip " + (DIMS.some(d => ST.ctx[d] == null) ? "warn" : "ok") + "'>"
+  + (DIMS.some(d => ST.ctx[d] == null) ? "partially unknown session" : "fully identified session") + "</span></div>";
+}
+
+/* ── page ─────────────────────────────────────────────────── */
+function render(){
+  const res = ST.chat;
+  let h = "";
+
+  h += "<div class='ask'><div class='ask-row'>"
+    + "<span style='font-size:15px'>✦</span>"
+    + "<input id='q' placeholder='Ask anything about Ramp…' value=\"" + esc(ST.chatQuery) + "\">"
+    + "<button class='btn lime' id='qgo'>Ask →</button></div>"
+    + "<div class='sugg'><span class='lab'>Try</span>"
+    + DEMOS.map((d, i) => "<button data-demo='" + i + "'>" + esc(d.q) + " <span class='muted'>· " + d.tag + "</span></button>").join("")
+    + "</div></div>";
+
+  h += "<div class='mode'>"
+    + "<span class='eyebrow'>Compare</span>"
+    + "<div class='seg' id='m-naive'>"
+    + "<button aria-pressed='" + (!ST.naive) + "'>Structured units</button>"
+    + "<button aria-pressed='" + (ST.naive) + "'>Naïve RAG over flat articles</button></div>"
+    + "<span class='tiny muted'>&nbsp;same question, same corpus, different data model</span></div>";
+
+  h += "<div class='rag'><div>";
+  if(!res){
+    h += "<div class='step'><div class='step-h'><span class='num'>1</span><b>Session user context</b>"
+      + "<span class='sub'>read by the retriever</span></div><div class='step-b'>" + ctxInline()
+      + "<div class='tiny muted' style='margin-top:11px'>In production this comes from the session, not a control. Set any dimension to "
+      + "<b>Unknown</b> to see how the retriever behaves when it genuinely doesn't know — that's the signed-out chat case.</div></div></div>";
+    h += "<div class='empty' style='margin-top:14px'>Ask a question, or pick one of the six seeded demos above."
+      + "<br><span class='tiny'>Each one is engineered to fire a different guardrail.</span></div>";
+  } else if(ST.naive){
+    h += renderNaive(res);
+  } else {
+    h += renderSteps(res);
+  }
+  h += "</div>";
+
+  /* guardrail rail */
+  h += "<div class='rail hi'><div class='rail-h'><span class='live'></span>Guardrails firing</div><div class='rail-b'>";
+  if(!res){
+    h += "<div class='tiny muted' style='padding:6px 4px'>Rules evaluate in order and log themselves here as they fire. Nothing is a soft preference — the first two are structural.</div>";
+    [["Superseded exclusion","a replaced source is removed from the pool, never down-ranked"],
+     ["Prerequisite &amp; ordering logic","if one answer has to come before another, the record says so"],
+     ["Tie / low-confidence guardrail","below the confidence bar it declines and logs; too ambiguous and it asks"]]
+      .forEach(([n, d]) => { h += "<div class='gr idle'><div class='n'><span class='tag'>idle</span>" + n + "</div><div class='d'>" + d + "</div></div>"; });
+  } else {
+    res.guard.forEach((g, i) => {
+      h += "<div class='gr " + g.cls + "' style='animation-delay:" + (i * 70) + "ms'>"
+        + "<div class='n'><span class='tag " + (g.tag === "fired" ? "hit" : "") + "'>" + g.tag + "</span>" + g.name + "</div>"
+        + "<div class='d'>" + g.d + "</div></div>";
+    });
+    if(GAP_LOG.length){
+      h += "<div class='glog'><div class='n'><span class='tag hit'>logged</span>Questions we don't cover yet</div><div class='d'>"
+        + GAP_LOG.map(g => "“" + esc(g.q) + "” <span class='mono'>×" + g.n + "</span>").join("<br>")
+        + "<br><br>Routed to the review queue as a demand-ranked content request.</div></div>";
+    }
+  }
+  h += "</div></div></div>";
+
+  $("#view").innerHTML = h;
+  wire();
+}
+
+function wire(){
+  const inp = $("#q");
+  if(inp){
+    $("#qgo").onclick = () => ask(inp.value);
+    inp.onkeydown = e => { if(e.key === "Enter") ask(inp.value); };
+  }
+  document.querySelectorAll("[data-demo]").forEach(b => {
+    b.onclick = () => {
+      const d = DEMOS[+b.getAttribute("data-demo")];
+      let changed = false;
+      if(d.ctx){ DIMS.forEach(k => { if(ST.ctx[k] !== d.ctx[k]){ ST.ctx[k] = d.ctx[k]; changed = true; } }); }
+      ask(d.q);
+      if(changed) toast("Session context set to <b>" + d.tag + "</b>",
+        "This demo needs the retriever to be missing some user context. Role, tier and region are now <b>unknown</b> — the same state a signed-out visitor arrives in.");
+    };
+  });
+  const mn = $("#m-naive");
+  if(mn){ mn.children[0].onclick = () => { ST.naive = false; render(); };
+          mn.children[1].onclick = () => { ST.naive = true;  render(); }; }
+  document.querySelectorAll("[data-ctx]").forEach(b => {
+    b.onclick = () => {
+      const [d, v] = b.getAttribute("data-ctx").split("::");
+      ST.ctx[d] = v || null;
+      if(ST.chatQuery) ST.chat = retrieve(ST.chatQuery, ST.ctx, {mode:"chat"});
+      render();
+    };
+  });
+  document.querySelectorAll("[data-setdim]").forEach(b => {
+    b.onclick = () => {
+      const [d, val] = b.getAttribute("data-setdim").split("::");
+      ST.ctx[d] = val;
+      ST.chat = retrieve(ST.chatQuery, ST.ctx, {mode:"chat"});
+      render();
+      toast("Context resolved: " + DIM_LABEL[d] + " = " + vlab(val),
+        "One question, one answer, then a scoped result — instead of a guess the reader has to audit themselves.");
+    };
+  });
+  const lg = $("#logGap"); if(lg) lg.onclick = logGap;
+  const tf = $("#tieFlag"); if(tf) tf.onclick = flagTie;
+}
+
+function ask(q){
+  q = (q || "").trim(); if(!q) return;
+  ST.chatQuery = q;
+  ST.chat = retrieve(q, ST.ctx, {mode:"chat"});
+  render();
+}
+
+function renderSteps(res){
+  let h = "";
+  const D = i => " style='animation-delay:" + (i * 130) + "ms'";
+
+  /* ① query understanding */
+  h += "<div class='step'" + D(0) + "><div class='step-h'><span class='num'>1</span><b>Query understanding</b>"
+    + "<span class='sub'>AI · classify + read context</span></div><div class='step-b'><div class='kv'>"
+    + "<div class='k'>query</div><div class='v'>“" + esc(ST.chatQuery) + "”</div>"
+    + "<div class='k'>intent → topic</div><div class='v'>" + (res.intent
+        ? "<span class='chip ink'>" + res.intent.topic + "</span>"
+        : "<span class='chip bad'>no topic matched</span>") + "</div>"
+    + "<div class='k'>user context</div><div class='v'>" + ctxInline() + "</div>"
+    + "</div></div></div>";
+
+  if(res.outcome === "gap"){
+    h += "<div class='step'" + D(1) + "><div class='step-h'><span class='num'>2</span><b>Assembly — declined</b>"
+      + "<span class='sub'>below the confidence threshold</span></div><div class='step-b' style='padding:0'>"
+      + "<div class='gap'><div class='q'>We don't cover this yet.</div>"
+      + "<p class='tiny' style='margin:0 0 11px;line-height:1.55'>Nothing cleared the confidence threshold, so nothing is written. It does not paraphrase an adjacent answer and it does not generate from the model's own priors. The question is logged instead.</p>"
+      + "<div style='display:flex;gap:8px;flex-wrap:wrap;align-items:center'>"
+      + "<button class='btn sm' id='logGap'>Log coverage gap → review queue</button>"
+      + "<span class='tiny muted'>this is the content backlog: demand you can rank</span></div></div></div></div>";
+    return h;
+  }
+
+  /* ③ assembly */
+  if(res.outcome === "disambiguate"){
+    h += "<div class='step'" + D(1) + "><div class='step-h'><span class='num'>2</span><b>Assembly — paused</b>"
+      + "<span class='sub'>AI · composer</span></div><div class='step-b' style='padding:0'><div class='disamb'>"
+      + "<div class='q'>Before I answer — " + (res.askDim === "role" ? "which best describes you?" : "what's your " + DIM_LABEL[res.askDim].toLowerCase() + "?") + "</div>"
+      + "<div class='why2'>This question resolves " + res.askVals.length + " different ways depending on your "
+      + DIM_LABEL[res.askDim].toLowerCase() + ", and this session doesn't know it. Guessing would hand you someone else's answer, so it asks once instead.</div>"
+      + "<div class='opts'>" + res.askVals.map(v => "<button class='btn sm lime' data-setdim='" + res.askDim + "::" + v + "'>" + vlab(v) + "</button>").join("") + "</div>"
+      + "</div></div></div>";
+    return h;
+  }
+
+  const comp = compose(res);
+  h += "<div class='step'" + D(1) + "><div class='step-h'><span class='num'>2</span><b>Assembly — grounded composition</b>"
+    + "<span class='sub'>AI · composer, cite-or-nothing</span></div><div class='step-b' style='padding:0'>";
+
+  if(res.outcome === "tie"){
+    h += "<div class='disamb' style='border-radius:0;border-left:0;border-right:0;border-top:0'>"
+      + "<div class='q'>Two answers are genuinely tied — here are both.</div>"
+      + "<div class='why2'>Neither is a more confident match than the other, so the system degrades gracefully instead of confidently picking one — and flags the pair for a human to separate.</div>"
+      + "<button class='btn sm' id='tieFlag'>Flag tie → review queue</button></div>";
+  }
+
+  h += "<div class='answer' style='border-radius:0;border:0'><div class='answer-h'>"
+    + "<span>Answer</span><span style='margin-left:auto;font-weight:600;letter-spacing:0;text-transform:none;font-size:11px;opacity:.75'>"
+    + comp.heads.length + " primary · " + comp.support.length + " supporting · " + (comp.heads.length + comp.support.length) + " citations</span></div>"
+    + "<div class='answer-b'>";
+  comp.heads.forEach(c => { h += "<p>" + c.u.content.short_answer + " " + cite(c.u.id) + "</p>"; });
+  if(comp.specific.length){
+    h += "<ul>" + comp.specific.map(c => "<li>" + c.u.content.short_answer + " " + cite(c.u.id) + "</li>").join("") + "</ul>";
+  }
+  if(comp.universal.length){
+    h += "<div class='note tiny'><b>True for everyone, regardless of role, tier or region:</b><ul style='margin:6px 0 0'>"
+      + comp.universal.map(c => "<li>" + c.u.content.short_answer + " " + cite(c.u.id) + "</li>").join("") + "</ul></div>";
+  }
+  h += "</div><div class='answer-f'>"
+    + "<span class='chip ok'>✓ every claim cited</span>"
+    + "<span class='chip dim'>context: " + DIMS.map(d => ST.ctx[d] ? vlab(ST.ctx[d]) : "?").join(" · ") + "</span>"
+    + "<span style='margin-left:auto'>click any citation to inspect the source it came from</span></div></div>";
+
+  h += "</div></div>";
+  return h;
+}
+
+function renderNaive(res){
+  const n = naiveFor(ST.chatQuery);
+  const good = (res.outcome === "answer" || res.outcome === "tie") ? compose(res) : null;
+  let h = "<div class='vs'>";
+  h += "<div class='vs-col bad'><div class='h'>✕ Naïve RAG · flat articles, arbitrary chunks</div><div class='b'>"
+    + "<div style='font-size:13.5px;line-height:1.62'>" + n.txt + "</div>"
+    + "<div class='flags'>" + n.flags.map(f => "<div><span class='" + f[0] + "'>" + (f[0] === "x" ? "✕" : "✓") + "</span><span>" + f[1] + "</span></div>").join("") + "</div>"
+    + "</div></div>";
+  h += "<div class='vs-col good'><div class='h'>✓ Structured units · same question, same corpus</div><div class='b'>";
+  if(res.outcome === "gap"){
+    h += "<div style='font-size:13.5px'><b>“We don't cover this yet.”</b> Nothing is asserted, and the question is logged as a coverage gap.</div>"
+      + "<div class='flags'><div><span class='c'>✓</span><span>Refusal is the correct answer — and it becomes a prioritised content request instead of a silent failure.</span></div></div>";
+  } else if(res.outcome === "disambiguate"){
+    h += "<div style='font-size:13.5px'><b>“" + (res.askDim === "role" ? "Which best describes you?" : "What's your " + DIM_LABEL[res.askDim].toLowerCase() + "?") + "”</b> — one question, then a scoped answer.</div>"
+      + "<div class='flags'><div><span class='c'>✓</span><span>The ambiguity is <i>visible</i> to the system, so it declines to guess and asks one question instead.</span></div></div>";
+  } else {
+    h += "<div style='font-size:13.5px;line-height:1.62'>"
+      + good.heads.map(c => "<p style='margin:0 0 9px'>" + c.u.content.short_answer + " " + cite(c.u.id) + "</p>").join("")
+      + (good.support.length ? "<ul style='margin:0;padding-left:19px;font-size:13px'>" + good.support.map(c => "<li style='margin:3px 0'>" + c.u.content.short_answer + " " + cite(c.u.id) + "</li>").join("") + "</ul>" : "")
+      + "</div>";
+    const f = [];
+    if(res.excluded.length) f.push("<b>The superseded source is excluded structurally</b> — the stale fact the naïve pipeline served simply can't be reached.");
+    const w = res.pool.filter(c => !c.pass);
+    if(w.length) f.push("<b>Content written for other roles, plans or regions never reaches the answer</b>, so no other audience's guidance can blend in.");
+    f.push("Every sentence carries a citation. There is no room for an uncited closing claim.");
+    h += "<div class='flags'>" + f.map(x => "<div><span class='c'>✓</span><span>" + x + "</span></div>").join("") + "</div>";
+  }
+  h += "</div></div></div>";
+  h += "<div class='tiny muted' style='margin-top:12px;text-align:center'>The left column is a hand-written illustration of the failure mode. The right column is generated live by <span class='mono'>retrieve()</span> from the same seed units.</div>";
+  return h;
+}
+
+function logGap(){
+  const q = ST.chatQuery;
+  const ex = GAP_LOG.find(g => g.q === q);
+  if(ex) ex.n++; else GAP_LOG.push({q:q, n:1});
+  render();
+  toast("Coverage gap logged",
+    "In the full prototype this appends to the <b>review queue</b> in the Operator Console as a demand-ranked content request. "
+    + "Pages don't share memory, so open the console to see the seeded equivalent.");
+}
+function flagTie(){
+  render();
+  toast("Tie flagged to the review queue",
+    "The consumer still got both options. The <b>operator</b> got a signal that the applicability metadata isn't yet fine-grained enough to separate them.");
+}
+
+render();
+</script>
+</body>
+</html>
